@@ -54,6 +54,7 @@ pub struct Lora {
 }
 
 /// Parameters for one generation. An empty prompt is valid in ABI v2.
+/// Floating-point options and LoRA multipliers must be finite.
 #[derive(Debug, Default, Serialize)]
 pub struct GenerationRequest {
     pub prompt: String,
@@ -92,7 +93,7 @@ pub struct GenerationRequest {
 }
 
 impl GenerationRequest {
-    fn validate_image_limits(&self) -> SDResult<()> {
+    fn validate(&self) -> SDResult<()> {
         let width = self.width.unwrap_or(512);
         let height = self.height.unwrap_or(512);
         for side in [width, height] {
@@ -107,6 +108,24 @@ impl GenerationRequest {
         }
         if !(1..=MAX_BATCH).contains(&self.batch_count.unwrap_or(1)) {
             return Err(SDError::InvalidInput("batch count must be from 1 to 16"));
+        }
+        for (value, error) in [
+            (self.cfg_scale, "cfg_scale must be finite"),
+            (self.guidance, "guidance must be finite"),
+            (self.control_strength, "control_strength must be finite"),
+            (self.strength, "strength must be finite"),
+        ] {
+            if matches!(value, Some(v) if !v.is_finite()) {
+                return Err(SDError::InvalidInput(error));
+            }
+        }
+        if self
+            .loras
+            .iter()
+            .filter_map(|lora| lora.multiplier)
+            .any(|v| !v.is_finite())
+        {
+            return Err(SDError::InvalidInput("LoRA multiplier must be finite"));
         }
         Ok(())
     }
@@ -139,7 +158,7 @@ struct WireRequest<'a> {
 
 impl<'a> ImageInputs<'a> {
     pub(crate) fn encode(self, request: &GenerationRequest) -> SDResult<(Vec<u8>, Vec<&'a [u8]>)> {
-        request.validate_image_limits()?;
+        request.validate()?;
         if self.mask_image.is_some() && self.init_image.is_none() {
             return Err(SDError::InvalidInput("a mask requires an initial image"));
         }
@@ -259,15 +278,15 @@ mod tests {
             batch_count: Some(16),
             ..Default::default()
         };
-        assert!(request.validate_image_limits().is_ok());
+        assert!(request.validate().is_ok());
         for height in [0, 63, 65, 4160, u32::MAX] {
             request.height = Some(height);
-            assert!(request.validate_image_limits().is_err());
+            assert!(request.validate().is_err());
         }
         request.height = None;
         for count in [0, 17, u32::MAX] {
             request.batch_count = Some(count);
-            assert!(request.validate_image_limits().is_err());
+            assert!(request.validate().is_err());
         }
     }
 }

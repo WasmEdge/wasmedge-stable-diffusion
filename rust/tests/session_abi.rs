@@ -2,7 +2,7 @@
 #![cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 
 use wasmedge_stable_diffusion::{
-    GenerationRequest, ImageFormat, ImageInputs, PluginError, SDError, Session, SessionConfig,
+    GenerationRequest, ImageFormat, ImageInputs, Lora, PluginError, SDError, Session, SessionConfig,
 };
 
 fn config() -> SessionConfig {
@@ -79,6 +79,40 @@ fn session_round_trip() {
         .unwrap();
     assert_eq!(batch.read(0, ImageFormat::Png, 4).unwrap(), b"test");
     session.close().unwrap();
+}
+
+#[test]
+fn rejects_non_finite_generation_options() {
+    let mut session = Session::open(&config()).unwrap();
+    let mut check = |field: &str, set: fn(&mut GenerationRequest, f32)| {
+        let mut req = request("numeric options");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            set(&mut req, value);
+            let result = session.generate(&req, ImageInputs::default());
+            assert!(
+                matches!(result, Err(SDError::InvalidInput(message)) if message.contains(field)),
+                "{field} = {value} returned {result:?}"
+            );
+        }
+        set(&mut req, 0.5);
+        session.generate(&req, ImageInputs::default()).unwrap();
+    };
+    check("cfg_scale", |req, v| req.cfg_scale = Some(v));
+    check("guidance", |req, v| req.guidance = Some(v));
+    check("control_strength", |req, v| req.control_strength = Some(v));
+    check("strength", |req, v| req.strength = Some(v));
+    check("LoRA multiplier", |req, v| {
+        req.loras = vec![
+            Lora {
+                path: "/models/first".into(),
+                multiplier: None,
+            },
+            Lora {
+                path: "/models/second".into(),
+                multiplier: Some(v),
+            },
+        ];
+    });
 }
 
 #[test]
