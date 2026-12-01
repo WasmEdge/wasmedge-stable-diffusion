@@ -1,73 +1,160 @@
-name: Release WASI CLI
+name: Release
 
 on:
-  push:
-    tags: ['v*']
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_pr:
+        description: Number of the merged release PR to retry
+        type: number
+        required: true
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.pull_request.number || inputs.release_pr }}
   cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   release:
-    if: ${{ !github.event.deleted }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.pull_request.merged && github.head_ref == 'release' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
     permissions:
       contents: write
+      pull-requests: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.build.outputs.version }}
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
+      - name: Resolve the merged release PR
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.release_pr }}
+        run: |
+          commit=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq -er --arg repo "$GH_REPO" '
+            select(.merged and .base.ref == "main" and .head.ref == "release" and .head.repo.full_name == $repo)
+            | .merge_commit_sha')
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.source.outputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the tag against the library and CLI versions
-        run: |
-          for manifest in rust/Cargo.toml example/Cargo.toml; do
-            version=$(cargo +stable metadata --manifest-path "$manifest" --format-version 1 --locked --no-deps | jq -er '.packages[0].version')
-            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-              echo "::error file=$manifest::Expected tag v$version, got $GITHUB_REF_NAME"
-              exit 1
-            fi
-          done
+      - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
+        with:
+          version: 0.22.2
 
-      - name: Build the WASI release asset
+      - name: Build the versioned WASI release asset
+        id: build
         run: |
+          package_version() {
+            cargo +stable metadata --manifest-path "$1" --format-version 1 --locked --no-deps | jq -er '.packages[0].version'
+          }
+          version=$(package_version rust/Cargo.toml)
+          [[ "$version" == "$(package_version example/Cargo.toml)" ]]
+          [[ "$version" == "$(awk '$1 == "##" {print $2; exit}' CHANGELOG.md)" ]]
           rustup target add --toolchain stable wasm32-wasip1
           cargo +stable build --locked --release --target wasm32-wasip1 \
             --manifest-path example/Cargo.toml --target-dir "$RUNNER_TEMP/target"
+          mkdir -p artifacts
           cp "$RUNNER_TEMP/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm" \
-            "$RUNNER_TEMP/wasmedge-stable-diffusion-$GITHUB_REF_NAME.wasm"
+            "artifacts/wasmedge-stable-diffusion-v$version.wasm"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Publish the asset on the matching release
+      - name: Publish the changelog and WASI asset on GitHub
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+          RELEASE_QUERY: >-
+            query($owner: String!, $repo: String!, $tag: String!) {
+              repository(owner: $owner, name: $repo) { release(tagName: $tag) { id } }
+            }
         run: |
-          tag=$GITHUB_REF_NAME
+          tag="v$VERSION"
           name="wasmedge-stable-diffusion-$tag.wasm"
-          asset="$RUNNER_TEMP/$name"
-          remote_commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
-          if [[ "$remote_commit" != "$(git rev-parse HEAD)" ]]; then
-            echo "::error::Tag $tag no longer points to the commit that was built"
-            exit 1
-          fi
-
-          prerelease=false
-          if [[ "${tag%%+*}" == *-* ]]; then prerelease=true; fi
-          if release=$(gh release view "$tag" --json assets,isDraft); then
-            digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
-            if [[ -z "$digest" ]]; then
-              gh release upload "$tag" "$asset"
-            elif [[ "$digest" != "sha256:$(sha256sum < "$asset" | cut -d' ' -f1)" ]]; then
-              echo "::error::Release $tag already contains a different $name"
-              exit 1
+          commit=$(git rev-parse HEAD)
+          digest="sha256:$(sha256sum < "artifacts/$name" | cut -d' ' -f1)"
+          release_id=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -f tag="$tag" \
+            -f query="$RELEASE_QUERY" --jq '.data.repository.release.id // ""')
+          if [[ -n "$release_id" ]]; then
+            release=$(gh release view "$tag" --json assets,isDraft,targetCommitish)
+            # A Knope draft may exist before GitHub creates its tag.
+            if tagged=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+              [[ "$tagged" == "$commit" ]]
+            else
+              jq -e --arg sha "$commit" '.isDraft and .targetCommitish == $sha' <<< "$release" >/dev/null
             fi
-            if jq -e '.isDraft' <<< "$release" > /dev/null; then
-              gh release edit "$tag" --draft=false --prerelease="$prerelease"
+            uploaded=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            if [[ -z "$uploaded" ]]; then
+              gh release upload "$tag" "artifacts/$name"
+            else
+              [[ "$uploaded" == "$digest" ]]
+            fi
+            if jq -e '.isDraft' <<< "$release" >/dev/null; then
+              gh release edit "$tag" --draft=false
             fi
           else
-            gh release create "$tag" "$asset" --verify-tag --generate-notes --prerelease="$prerelease"
+            knope release --verbose
           fi
+          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" == "$commit" ]]
+          gh release view "$tag" --json isDraft,assets | jq -e --arg name "$name" --arg digest "$digest" \
+            '(.isDraft | not) and any(.assets[]; .name == $name and .digest == $digest)' >/dev/null
+
+  publish-crate:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check whether this crate was already published
+        id: registry
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          crate=wasmedge_stable_diffusion
+          response="$RUNNER_TEMP/crate-version.json"
+          status=$(curl -sS --retry 3 -o "$response" -w '%{http_code}' -A "WasmEdge release ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$crate/$VERSION")
+          case "$status" in
+            404) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+            200)
+              archive="$RUNNER_TEMP/$crate-$VERSION.crate"
+              checksum=$(jq -er '.version | select(.yanked == false) | .checksum' "$response")
+              curl -fsSL --retry 3 "https://static.crates.io/crates/$crate/$crate-$VERSION.crate" -o "$archive"
+              [[ "$(sha256sum < "$archive" | cut -d' ' -f1)" == "$checksum" ]]
+              tar -xzOf "$archive" "$crate-$VERSION/.cargo_vcs_info.json" | jq -e --arg sha "$(git rev-parse HEAD)" \
+                '.git.sha1 == $sha and .git.dirty != true and .path_in_vcs == "rust"' >/dev/null
+              ;;
+            *) echo "::error::crates.io returned HTTP $status for $crate $VERSION"; exit 1 ;;
+          esac
+
+      - name: Authenticate with crates.io
+        if: steps.registry.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish the Rust guest library
+        if: steps.registry.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo +stable publish --locked --registry crates-io --manifest-path rust/Cargo.toml

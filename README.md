@@ -62,10 +62,24 @@ cargo build --locked --release --target wasm32-wasip1 \
 wasm="$build_dir/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm"
 ```
 
-To publish a version, update both package versions and their lockfiles, then
-push the corresponding `v<version>` tag. The release workflow builds that
-commit and attaches `wasmedge-stable-diffusion-v<version>.wasm` to its
-GitHub Release.
+## Releases
+
+Knope reads Conventional Commits merged into `main` and opens or updates the
+`release` PR with the next version, both Cargo manifests and lockfiles, and
+`CHANGELOG.md`. During `0.x`, a breaking change bumps the minor version.
+A `feat` or `fix` bumps the patch version.
+
+Merging the release PR publishes the `v<version>` GitHub Release with its
+changelog and `wasmedge-stable-diffusion-v<version>.wasm`. The next job
+publishes the `wasmedge_stable_diffusion` library from the same commit to
+crates.io. To retry, rerun the failed jobs or dispatch the Release workflow
+on `main` with the merged release PR number.
+
+Before the first automated publish, a crate owner must register the GitHub
+repository `WasmEdge/wasmedge-stable-diffusion` and workflow `release.yml`
+as a Trusted Publisher for `wasmedge_stable_diffusion`. Leave the environment
+field empty. GitHub Actions obtains a short-lived token for each publish.
+See the [crates.io Trusted Publishing guide](https://crates.io/docs/trusted-publishing).
 
 ## Rust API
 

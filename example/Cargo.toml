@@ -2,6 +2,7 @@
 name = "wasmedge_stable_diffusion_example"
 version = "0.4.0"
 edition = "2021"
+publish = false
 
 [dependencies]
 wasmedge_stable_diffusion = { path = "../rust" }
