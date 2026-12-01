@@ -38,15 +38,23 @@ jobs:
 
       - name: Run rustfmt
         run: |
-          cd rust
-          cargo fmt -- --check
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo fmt --manifest-path example/Cargo.toml --check
 
       - name: Run clippy
         run: |
-          cd rust
-          cargo clippy -- -D warnings
+          cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path example/Cargo.toml --all-targets --target wasm32-wasip1 -- -D warnings
+
+      - name: Test the library and CLI
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml
+          cargo test --locked --manifest-path example/Cargo.toml
+
+      - name: Test the WASI session ABI
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/rust/tests/mock-host.cjs
+        run: cargo test --locked --manifest-path rust/Cargo.toml --target wasm32-wasip1 --test session_abi
 
       - name: Build
-        run: |
-          cd rust
-          cargo build --target=wasm32-wasip1 --release
+        run: cargo build --locked --manifest-path example/Cargo.toml --target wasm32-wasip1 --release

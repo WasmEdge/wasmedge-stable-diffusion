@@ -101,3 +101,23 @@ ABI v2 removed PhotoMaker and Canny preprocessing. For models quantized in
 their files, an incompatible LoRA can still terminate the host process. The
 guest's buffer checks apply to guest memory. The embedder controls memory
 available for model loading and inference. See the [plug-in's model and LoRA rules](https://github.com/WasmEdge/WasmEdge/blob/029b3866c23be9dfb8b38869f20a3755b26e403e/plugins/wasmedge_stablediffusion/ABI.md#64-lora-and-embedding-files).
+
+## Tests
+
+The WASI integration tests run the compiled guest against a Node.js test host.
+They check the blob table, ABI version, close behavior and result lengths.
+
+```sh
+cargo test --locked --manifest-path rust/Cargo.toml
+cargo test --locked --manifest-path example/Cargo.toml
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/rust/tests/mock-host.cjs" \
+  cargo test --locked --manifest-path rust/Cargo.toml --target wasm32-wasip1 --test session_abi
+```
+
+With the plug-in installed and an SD 1.5 model available, run the same-session
+PNG-to-image and raw RGB test against WasmEdge:
+
+```sh
+CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmedge --dir /models:$PWD/models:readonly --env SD_TEST_MODEL=/models/sd-v1-5.safetensors" \
+  cargo test --locked --manifest-path rust/Cargo.toml --target wasm32-wasip1 --test real_plugin -- --ignored
+```
