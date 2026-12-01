@@ -14,6 +14,7 @@ permissions: {}
 jobs:
   prepare-release:
     if: >-
+      github.repository == 'WasmEdge/wasmedge-stable-diffusion' &&
       github.ref == 'refs/heads/main' &&
       !contains(github.event.head_commit.message, 'chore: prepare release') &&
       !contains(github.event.head_commit.message, 'chore: release wasmedge-stable-diffusion')
@@ -49,8 +50,15 @@ jobs:
           else
             # A release PR can already be merged while its GitHub tag is still being published.
             version=$(awk '$1 == "##" {print $2; exit}' CHANGELOG.md)
+            [[ -n "$version" ]]
             if ! git show-ref --verify --quiet "refs/tags/v$version"; then
-              git tag "v$version" "$(git log --first-parent -1 --format=%H -- CHANGELOG.md)"
+              # Find where this heading appeared on main, ignoring later edits to its notes or date.
+              pattern=${version//./[.]}
+              pattern=${pattern//+/[+]}
+              introduced=$(git log --first-parent --no-patch -1 --format=%H \
+                --pickaxe-regex -S"^##[[:space:]]+$pattern([[:space:]]|$)" -- CHANGELOG.md)
+              [[ -n "$introduced" ]]
+              git tag "v$version" "$introduced"
             fi
           fi
 

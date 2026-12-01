@@ -25,7 +25,8 @@ type = "PrepareRelease"
 
 [[workflows.steps]]
 type = "Command"
-command = 'git commit --signoff -m "chore: prepare release $version"'
+command = 'tree=$(git write-tree) && git commit --signoff -m "chore: prepare release $version" --trailer "Prepared-tree: $tree"'
+shell = true
 
 [[workflows.steps]]
 type = "Command"

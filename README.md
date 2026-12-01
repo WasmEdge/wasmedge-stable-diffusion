@@ -64,23 +64,61 @@ wasm="$build_dir/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm"
 
 ## Releases
 
-Knope reads Conventional Commits merged into `main` and opens or updates the
-`release` PR with the next version, both Cargo manifests and lockfiles, and
-`CHANGELOG.md`. During `0.x`, a breaking change bumps the minor version.
-A `feat` or `fix` bumps the patch version.
+Configure GitHub and crates.io before enabling automatic releases in
+`WasmEdge/wasmedge-stable-diffusion`.
 
-Merging the release PR publishes the `v<version>` GitHub Release with its
-changelog and `wasmedge-stable-diffusion-v<version>.wasm`. The next job
-publishes the `wasmedge_stable_diffusion` library from the same commit to
-crates.io. To retry, rerun the failed jobs or dispatch the Release workflow
-on `main` with the merged release PR number. Rebuilds use the Rust compiler
-pinned in that release commit's `.github/actions/setup-release-rust/action.yml`.
+1. In **Settings → Actions → General → Workflow permissions**, enable
+   **Allow GitHub Actions to create and approve pull requests**.
+   [GitHub Actions repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#preventing-github-actions-from-creating-or-approving-pull-requests)
+2. In **Settings → Environments**, create `crates-io`. Under **Deployment
+   branches and tags**, choose **Selected branches and tags** and add a single
+   **Branch** rule for `main`. Leave the tag rules empty.
+3. A crate owner must register repository `WasmEdge/wasmedge-stable-diffusion`,
+   workflow `release.yml` and environment `crates-io` as a Trusted Publisher
+   for `wasmedge_stable_diffusion`. Replace any existing entry for this workflow
+   that has an empty environment. [crates.io Trusted Publishing guide](https://crates.io/docs/trusted-publishing)
 
-Before the first automated publish, a crate owner must register the GitHub
-repository `WasmEdge/wasmedge-stable-diffusion` and workflow `release.yml`
-as a Trusted Publisher for `wasmedge_stable_diffusion`. Leave the environment
-field empty. GitHub Actions obtains a short-lived token for each publish.
-See the [crates.io Trusted Publishing guide](https://crates.io/docs/trusted-publishing).
+Knope reads Conventional Commits on `main` and opens or refreshes the
+`release` PR with both Cargo manifests and lockfiles and `CHANGELOG.md`.
+During `0.x`, a breaking change bumps the minor version. A `feat` or `fix`
+bumps the patch version. After each bot update, a maintainer with write access
+must select **Approve workflows to run** on the PR for the Rust checks to start.
+If `main` advances, let **Prepare Release** regenerate the PR before merging.
+[GitHub's workflow approval behavior](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)
+
+On merge, **Release** compares the merged tree with the prepared PR and checks
+crates.io before publishing the `v<version>` GitHub Release with its changelog
+and WASI CLI. The next job publishes the crate from the same commit. A retry
+accepts an existing crate only when its archive checksum matches the local
+package and the version is active. Both artifacts use the Rust toolchain pinned
+in that commit's `.github/actions/setup-release-rust/action.yml`.
+
+Rerun the failed jobs or dispatch **Release** on `main` with the merged PR
+number. If the merged tree was stale, revert the release PR's version and
+changelog changes on `main` and run **Prepare Release** to get a fresh PR.
+
+### Recover a GitHub release after workflow files change
+
+If creating or publishing a draft for an older commit returns HTTP 403 or 404
+after `.github/workflows/` changes on `main`, GitHub can require **Workflows**
+write permission in addition to **Contents** write. A maintainer can complete
+the GitHub step with a credential that has both permissions.
+[GitHub Releases API permissions](https://docs.github.com/en/rest/releases/releases#create-a-release)
+
+1. Use the tag and full merge SHA logged by **Publish the changelog and WASI
+   asset on GitHub**. If the remote tag exists, verify that it resolves to this
+   SHA. If the release is missing, create a draft with
+   `gh release create "$tag" --draft --target "$commit" --title "$title" --notes-file "$notes"`
+   in this repository. Use that version's heading and notes from the merge
+   commit's `CHANGELOG.md` and add `--prerelease` for a prerelease version.
+2. Dispatch **Release** with the same PR number to upload and verify the
+   runner-built WASI asset. If publishing the draft still needs maintainer
+   permissions, inspect `gh release view "$tag" --json isDraft,targetCommitish,assets`.
+   Check the draft target or existing tag against the merge SHA and the uploaded
+   asset's name and SHA-256 against the workflow log. Publish the verified draft
+   with `gh release edit "$tag" --draft=false`.
+3. Dispatch **Release** again with the same PR number to verify the public
+   asset and finish the crates.io job.
 
 ## Rust API
 

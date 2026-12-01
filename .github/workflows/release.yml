@@ -24,9 +24,11 @@ defaults:
 jobs:
   release:
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.pull_request.merged && github.head_ref == 'release' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      github.repository == 'WasmEdge/wasmedge-stable-diffusion' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged && github.head_ref == 'release' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -34,6 +36,7 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       version: ${{ steps.build.outputs.version }}
+      checksum: ${{ steps.build.outputs.checksum }}
     env:
       GH_REPO: ${{ github.repository }}
     steps:
@@ -43,24 +46,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.release_pr }}
         run: |
-          commit=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq -er --arg repo "$GH_REPO" '
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq -er --arg repo "$GH_REPO" '
             select(.merged and .base.ref == "main" and .head.ref == "release" and .head.repo.full_name == $repo)
-            | .merge_commit_sha')
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+            | "commit=\(.merge_commit_sha)\nprepared=\(.head.sha)"' >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Keep the original source path for reproducible WASI binaries on retries.
+      - name: Check out the release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.commit }}
-          fetch-depth: 0
           persist-credentials: false
 
-      - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
-        with:
-          version: 0.22.2
+      - name: Verify the merged tree matches the prepared release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED: ${{ steps.source.outputs.prepared }}
+        run: |
+          # The original PR head can be outside main's history after a squash or rebase.
+          prepared=$(gh api "repos/$GH_REPO/git/commits/$PREPARED")
+          pr_tree=$(jq -er 'select((.parents | length) == 1 and (.message | startswith("chore: prepare release ")))
+            | .tree.sha' <<< "$prepared")
+          # A rebase of the release branch keeps Knope's original tree in the trailer.
+          # Older preparation commits carry only the tree in the PR head itself.
+          recorded_tree=$(jq -r '.message' <<< "$prepared" | git interpret-trailers --parse | sed -n 's/^Prepared-tree: //p')
+          if [[ "$(git rev-parse 'HEAD^{tree}')" != "$pr_tree" || "${recorded_tree:-$pr_tree}" != "$pr_tree" ]]; then
+            echo "::error::The merged tree differs from the prepared release PR. Regenerate the release against main."
+            exit 1
+          fi
 
       - uses: ./.github/actions/setup-release-rust
 
-      - name: Build the versioned WASI release asset
+      - name: Build the WASI asset and package the release crate
         id: build
         run: |
           package_version() {
@@ -72,88 +88,63 @@ jobs:
           rustup target add wasm32-wasip1
           cargo build --locked --release --target wasm32-wasip1 \
             --manifest-path example/Cargo.toml --target-dir "$RUNNER_TEMP/target"
-          mkdir -p artifacts
           cp "$RUNNER_TEMP/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm" \
-            "artifacts/wasmedge-stable-diffusion-v$version.wasm"
+            "$RUNNER_TEMP/wasmedge-stable-diffusion-v$version.wasm"
+          cargo package --locked --no-verify --registry crates-io \
+            --manifest-path rust/Cargo.toml --target-dir "$RUNNER_TEMP/target"
+          crate="$RUNNER_TEMP/target/package/wasmedge_stable_diffusion-$version.crate"
+          checksum=$(sha256sum < "$crate" | cut -d' ' -f1)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+
+      # A dispatch retry uses the running workflow's checks even for an older release.
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-automation
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check crates.io before changing the GitHub release
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          CHECKSUM: ${{ steps.build.outputs.checksum }}
+        run: bash release-automation/.github/scripts/check-release-crate.sh
 
       - name: Publish the changelog and WASI asset on GitHub
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.build.outputs.version }}
-          RELEASE_QUERY: >-
-            query($owner: String!, $repo: String!, $tag: String!) {
-              repository(owner: $owner, name: $repo) { release(tagName: $tag) { id } }
-            }
-        run: |
-          tag="v$VERSION"
-          name="wasmedge-stable-diffusion-$tag.wasm"
-          commit=$(git rev-parse HEAD)
-          digest="sha256:$(sha256sum < "artifacts/$name" | cut -d' ' -f1)"
-          release_id=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -f tag="$tag" \
-            -f query="$RELEASE_QUERY" --jq '.data.repository.release.id // ""')
-          if [[ -n "$release_id" ]]; then
-            release=$(gh release view "$tag" --json assets,isDraft,targetCommitish)
-            # A Knope draft may exist before GitHub creates its tag.
-            if tagged=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
-              [[ "$tagged" == "$commit" ]]
-            else
-              jq -e --arg sha "$commit" '.isDraft and .targetCommitish == $sha' <<< "$release" >/dev/null
-            fi
-            asset=$(jq -c --arg name "$name" '.assets[] | select(.name == $name)' <<< "$release")
-            # GitHub can leave an empty starter asset when an upload fails.
-            if [[ -n "$asset" ]] && jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
-              gh api --method DELETE "$(jq -er '.apiUrl' <<< "$asset")"
-              asset=''
-            fi
-            if [[ -z "$asset" ]]; then
-              gh release upload "$tag" "artifacts/$name"
-            else
-              jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null
-            fi
-            if jq -e '.isDraft' <<< "$release" >/dev/null; then
-              gh release edit "$tag" --draft=false
-            fi
-          else
-            knope release --verbose
-          fi
-          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" == "$commit" ]]
-          gh release view "$tag" --json isDraft,assets | jq -e --arg name "$name" --arg digest "$digest" \
-            '(.isDraft | not) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' >/dev/null
+        run: bash release-automation/.github/scripts/publish-github-release.sh
 
   publish-crate:
     needs: release
     runs-on: ubuntu-latest
+    environment: crates-io
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release.outputs.commit }}
+          path: release-automation
+          sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: Check whether this crate was already published
+      - name: Recheck crates.io before requesting a publishing token
         id: registry
         env:
           VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          crate=wasmedge_stable_diffusion
-          response="$RUNNER_TEMP/crate-version.json"
-          status=$(curl -sS --retry 3 -o "$response" -w '%{http_code}' -A "WasmEdge release ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
-            "https://crates.io/api/v1/crates/$crate/$VERSION")
-          case "$status" in
-            404) echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
-            200)
-              archive="$RUNNER_TEMP/$crate-$VERSION.crate"
-              checksum=$(jq -er '.version | select(.yanked == false) | .checksum' "$response")
-              curl -fsSL --retry 3 "https://static.crates.io/crates/$crate/$crate-$VERSION.crate" -o "$archive"
-              [[ "$(sha256sum < "$archive" | cut -d' ' -f1)" == "$checksum" ]]
-              tar -xzOf "$archive" "$crate-$VERSION/.cargo_vcs_info.json" | jq -e --arg sha "$(git rev-parse HEAD)" \
-                '.git.sha1 == $sha and .git.dirty != true and .path_in_vcs == "rust"' >/dev/null
-              ;;
-            *) echo "::error::crates.io returned HTTP $status for $crate $VERSION"; exit 1 ;;
-          esac
+          CHECKSUM: ${{ needs.release.outputs.checksum }}
+        run: bash release-automation/.github/scripts/check-release-crate.sh
+
+      - name: Check out the release source
+        if: steps.registry.outputs.publish == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-release-rust
         if: steps.registry.outputs.publish == 'true'
