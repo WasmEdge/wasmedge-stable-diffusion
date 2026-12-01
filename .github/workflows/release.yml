@@ -58,17 +58,19 @@ jobs:
         with:
           version: 0.22.2
 
+      - uses: ./.github/actions/setup-release-rust
+
       - name: Build the versioned WASI release asset
         id: build
         run: |
           package_version() {
-            cargo +stable metadata --manifest-path "$1" --format-version 1 --locked --no-deps | jq -er '.packages[0].version'
+            cargo metadata --manifest-path "$1" --format-version 1 --locked --no-deps | jq -er '.packages[0].version'
           }
           version=$(package_version rust/Cargo.toml)
           [[ "$version" == "$(package_version example/Cargo.toml)" ]]
           [[ "$version" == "$(awk '$1 == "##" {print $2; exit}' CHANGELOG.md)" ]]
-          rustup target add --toolchain stable wasm32-wasip1
-          cargo +stable build --locked --release --target wasm32-wasip1 \
+          rustup target add wasm32-wasip1
+          cargo build --locked --release --target wasm32-wasip1 \
             --manifest-path example/Cargo.toml --target-dir "$RUNNER_TEMP/target"
           mkdir -p artifacts
           cp "$RUNNER_TEMP/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm" \
@@ -148,6 +150,9 @@ jobs:
             *) echo "::error::crates.io returned HTTP $status for $crate $VERSION"; exit 1 ;;
           esac
 
+      - uses: ./.github/actions/setup-release-rust
+        if: steps.registry.outputs.publish == 'true'
+
       - name: Authenticate with crates.io
         if: steps.registry.outputs.publish == 'true'
         id: auth
@@ -157,4 +162,4 @@ jobs:
         if: steps.registry.outputs.publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo +stable publish --locked --registry crates-io --manifest-path rust/Cargo.toml
+        run: cargo publish --locked --registry crates-io --manifest-path rust/Cargo.toml

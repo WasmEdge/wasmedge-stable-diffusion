@@ -73,7 +73,8 @@ Merging the release PR publishes the `v<version>` GitHub Release with its
 changelog and `wasmedge-stable-diffusion-v<version>.wasm`. The next job
 publishes the `wasmedge_stable_diffusion` library from the same commit to
 crates.io. To retry, rerun the failed jobs or dispatch the Release workflow
-on `main` with the merged release PR number.
+on `main` with the merged release PR number. Rebuilds use the Rust compiler
+pinned in that release commit's `.github/actions/setup-release-rust/action.yml`.
 
 Before the first automated publish, a crate owner must register the GitHub
 repository `WasmEdge/wasmedge-stable-diffusion` and workflow `release.yml`

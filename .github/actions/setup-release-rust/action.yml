@@ -1,0 +1,11 @@
+name: Set up release Rust
+description: Install the Rust compiler recorded in the checked-out release commit
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RUSTUP_TOOLCHAIN: 1.100.1
+      run: |
+        rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+        echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
