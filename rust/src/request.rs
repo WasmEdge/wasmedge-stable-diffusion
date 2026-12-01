@@ -169,7 +169,7 @@ pub(crate) fn encode_json(value: &impl Serialize) -> SDResult<Vec<u8>> {
     json.resize(MAX_JSON_BYTES, 0);
     let mut remaining = json.as_mut_slice();
     serde_json::to_writer(&mut remaining, value).map_err(|err| {
-        if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+        if err.is_io() {
             SDError::InvalidInput("configuration or request exceeds 65,536 JSON bytes")
         } else {
             SDError::Json(err)
@@ -183,7 +183,7 @@ pub(crate) fn encode_json(value: &impl Serialize) -> SDResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
     #[test]
     fn optional_config_fields_are_omitted_and_strings_round_trip() {
@@ -196,13 +196,14 @@ mod tests {
             ..Default::default()
         };
         let value: Value = serde_json::from_slice(&encode_json(&config).unwrap()).unwrap();
-        assert_eq!(
-            value,
-            json!({
+        let expected: Value = serde_json::from_str(
+            r#"{
                 "diffusion_model_path": "/models/split.safetensors",
                 "embeddings": [{"name": "a\"b", "path": "/models/星.safetensors"}]
-            })
-        );
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(value, expected);
     }
 
     #[test]
@@ -219,6 +220,12 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_json_keys_report_a_serialization_error() {
+        let value = std::collections::BTreeMap::from([([1, 2], true)]);
+        assert!(matches!(encode_json(&value), Err(SDError::Json(_))));
+    }
+
+    #[test]
     fn sparse_inputs_use_contiguous_blob_indices() {
         let request = GenerationRequest {
             seed: Some(i64::MIN),
@@ -231,12 +238,11 @@ mod tests {
         .encode(&request)
         .unwrap();
         assert_eq!(blobs, [b"control".as_slice()]);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&encoded).unwrap(),
-            json!({
-                "prompt": "", "seed": i64::MIN, "control_image": {"blob": 0}
-            })
-        );
+        let expected: Value = serde_json::from_str(
+            r#"{"prompt":"","seed":-9223372036854775808,"control_image":{"blob":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), expected);
         assert!(ImageInputs {
             mask_image: Some(b"mask"),
             ..Default::default()
