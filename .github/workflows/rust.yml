@@ -31,6 +31,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check for committed Wasm binaries
+        run: |
+          binaries=$(git ls-files -- '*.wasm')
+          if [[ -n "$binaries" ]]; then
+            printf 'Publish compiled Wasm as release assets instead of committing these files:\n%s\n' "$binaries" >&2
+            exit 1
+          fi
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Enable wasm32-wasip1 target

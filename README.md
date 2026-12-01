@@ -6,7 +6,7 @@ A session loads a model and can serve both text-to-image and image-to-image
 requests. See the [upstream ABI](https://github.com/WasmEdge/WasmEdge/blob/029b3866c23be9dfb8b38869f20a3755b26e403e/plugins/wasmedge_stablediffusion/ABI.md)
 for accepted model formats, option names and limits.
 
-## Build and run
+## Download and run
 
 Use a WasmEdge runtime and matching plug-in built with
 [WasmEdge PR #5672](https://github.com/WasmEdge/WasmEdge/pull/5672) or later.
@@ -16,12 +16,14 @@ plug-in (set `WASMEDGE_PLUGIN_PATH` to its directory when using a build tree).
 With WasmEdge's stand-in, `Session::open` reports ABI version 0. An older
 plug-in missing the session imports fails at Wasm module instantiation.
 
-From the root of this guest repository:
+Each published guest version has its own CLI in [GitHub Releases](https://github.com/WasmEdge/wasmedge-stable-diffusion/releases).
+Run the following in the directory where you keep your models and output,
+using the tag of the release you want.
 
 ```sh
-rustup target add wasm32-wasip1
-cargo build --locked --release --target wasm32-wasip1 --manifest-path example/Cargo.toml
-wasm=example/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm
+tag=v0.4.0
+wasm="wasmedge-stable-diffusion-$tag.wasm"
+gh release download "$tag" --repo WasmEdge/wasmedge-stable-diffusion --pattern "$wasm"
 ```
 
 Place your model in `models/` and create a separate output directory. The
@@ -46,6 +48,24 @@ writes `dawn.png`, `dawn-2.png` and `dawn-3.png` one at a time. The CLI
 defaults to a 128 MiB guest buffer limit per image. Set `--max-image-bytes`
 to change it. The host independently enforces its image dimensions and model
 limits.
+
+## Build from source
+
+From the repository root, compile the CLI into a temporary directory. Use
+the resulting `$wasm` in the run commands above.
+
+```sh
+rustup target add wasm32-wasip1
+build_dir=$(mktemp -d)
+cargo build --locked --release --target wasm32-wasip1 \
+  --manifest-path example/Cargo.toml --target-dir "$build_dir"
+wasm="$build_dir/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm"
+```
+
+To publish a version, update both package versions and their lockfiles, then
+push the corresponding `v<version>` tag. The release workflow builds that
+commit and attaches `wasmedge-stable-diffusion-v<version>.wasm` to its
+GitHub Release.
 
 ## Rust API
 

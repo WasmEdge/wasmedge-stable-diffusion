@@ -1,0 +1,73 @@
+name: Release WASI CLI
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check the tag against the library and CLI versions
+        run: |
+          for manifest in rust/Cargo.toml example/Cargo.toml; do
+            version=$(cargo +stable metadata --manifest-path "$manifest" --format-version 1 --locked --no-deps | jq -er '.packages[0].version')
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error file=$manifest::Expected tag v$version, got $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+
+      - name: Build the WASI release asset
+        run: |
+          rustup target add --toolchain stable wasm32-wasip1
+          cargo +stable build --locked --release --target wasm32-wasip1 \
+            --manifest-path example/Cargo.toml --target-dir "$RUNNER_TEMP/target"
+          cp "$RUNNER_TEMP/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm" \
+            "$RUNNER_TEMP/wasmedge-stable-diffusion-$GITHUB_REF_NAME.wasm"
+
+      - name: Publish the asset on the matching release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          name="wasmedge-stable-diffusion-$tag.wasm"
+          asset="$RUNNER_TEMP/$name"
+          remote_commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+          if [[ "$remote_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag $tag no longer points to the commit that was built"
+            exit 1
+          fi
+
+          prerelease=false
+          if [[ "${tag%%+*}" == *-* ]]; then prerelease=true; fi
+          if release=$(gh release view "$tag" --json assets,isDraft); then
+            digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            if [[ -z "$digest" ]]; then
+              gh release upload "$tag" "$asset"
+            elif [[ "$digest" != "sha256:$(sha256sum < "$asset" | cut -d' ' -f1)" ]]; then
+              echo "::error::Release $tag already contains a different $name"
+              exit 1
+            fi
+            if jq -e '.isDraft' <<< "$release" > /dev/null; then
+              gh release edit "$tag" --draft=false --prerelease="$prerelease"
+            fi
+          else
+            gh release create "$tag" "$asset" --verify-tag --generate-notes --prerelease="$prerelease"
+          fi
