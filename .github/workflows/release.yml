@@ -100,11 +100,16 @@ jobs:
             else
               jq -e --arg sha "$commit" '.isDraft and .targetCommitish == $sha' <<< "$release" >/dev/null
             fi
-            uploaded=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
-            if [[ -z "$uploaded" ]]; then
+            asset=$(jq -c --arg name "$name" '.assets[] | select(.name == $name)' <<< "$release")
+            # GitHub can leave an empty starter asset when an upload fails.
+            if [[ -n "$asset" ]] && jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
+              gh api --method DELETE "$(jq -er '.apiUrl' <<< "$asset")"
+              asset=''
+            fi
+            if [[ -z "$asset" ]]; then
               gh release upload "$tag" "artifacts/$name"
             else
-              [[ "$uploaded" == "$digest" ]]
+              jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null
             fi
             if jq -e '.isDraft' <<< "$release" >/dev/null; then
               gh release edit "$tag" --draft=false
@@ -114,7 +119,7 @@ jobs:
           fi
           [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)" == "$commit" ]]
           gh release view "$tag" --json isDraft,assets | jq -e --arg name "$name" --arg digest "$digest" \
-            '(.isDraft | not) and any(.assets[]; .name == $name and .digest == $digest)' >/dev/null
+            '(.isDraft | not) and any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' >/dev/null
 
   publish-crate:
     needs: release
