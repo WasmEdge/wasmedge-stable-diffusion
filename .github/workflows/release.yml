@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_pr:
+        description: Number of the merged release PR to retry
+        type: number
+        required: true
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || inputs.release_pr }}
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'WasmEdge/wasmedge-stable-diffusion' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged && github.head_ref == 'release' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.build.outputs.version }}
+      checksum: ${{ steps.build.outputs.checksum }}
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Resolve the merged release PR
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.release_pr }}
+        run: |
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" | jq -er --arg repo "$GH_REPO" '
+            select(.merged and .base.ref == "main" and .head.ref == "release" and .head.repo.full_name == $repo)
+            | "commit=\(.merge_commit_sha)\nprepared=\(.head.sha)"' >> "$GITHUB_OUTPUT"
+
+      # Keep the original source path for reproducible WASI binaries on retries.
+      - name: Check out the release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          persist-credentials: false
+
+      - name: Verify the merged tree matches the prepared release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED: ${{ steps.source.outputs.prepared }}
+        run: |
+          # The original PR head can be outside main's history after a squash or rebase.
+          prepared=$(gh api "repos/$GH_REPO/git/commits/$PREPARED")
+          pr_tree=$(jq -er 'select((.parents | length) == 1 and (.message | startswith("chore: prepare release ")))
+            | .tree.sha' <<< "$prepared")
+          # A rebase of the release branch keeps Knope's original tree in the trailer.
+          # Older preparation commits carry only the tree in the PR head itself.
+          recorded_tree=$(jq -r '.message' <<< "$prepared" | git interpret-trailers --parse | sed -n 's/^Prepared-tree: //p')
+          if [[ "$(git rev-parse 'HEAD^{tree}')" != "$pr_tree" || "${recorded_tree:-$pr_tree}" != "$pr_tree" ]]; then
+            echo "::error::The merged tree differs from the prepared release PR. Regenerate the release against main."
+            exit 1
+          fi
+
+      - uses: ./.github/actions/setup-release-rust
+
+      - name: Build the WASI asset and package the release crate
+        id: build
+        run: |
+          package_version() {
+            cargo metadata --manifest-path "$1" --format-version 1 --locked --no-deps | jq -er '.packages[0].version'
+          }
+          version=$(package_version rust/Cargo.toml)
+          [[ "$version" == "$(package_version example/Cargo.toml)" ]]
+          [[ "$version" == "$(awk '$1 == "##" {print $2; exit}' CHANGELOG.md)" ]]
+          rustup target add wasm32-wasip1
+          cargo build --locked --release --target wasm32-wasip1 \
+            --manifest-path example/Cargo.toml --target-dir "$RUNNER_TEMP/target"
+          cp "$RUNNER_TEMP/target/wasm32-wasip1/release/wasmedge_stable_diffusion_example.wasm" \
+            "$RUNNER_TEMP/wasmedge-stable-diffusion-v$version.wasm"
+          cargo package --locked --no-verify --registry crates-io \
+            --manifest-path rust/Cargo.toml --target-dir "$RUNNER_TEMP/target"
+          crate="$RUNNER_TEMP/target/package/wasmedge_stable_diffusion-$version.crate"
+          checksum=$(sha256sum < "$crate" | cut -d' ' -f1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+
+      # A dispatch retry uses the running workflow's checks even for an older release.
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-automation
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check crates.io before changing the GitHub release
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          CHECKSUM: ${{ steps.build.outputs.checksum }}
+        run: bash release-automation/.github/scripts/check-release-crate.sh
+
+      - name: Publish the changelog and WASI asset on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: bash release-automation/.github/scripts/publish-github-release.sh
+
+  publish-crate:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-automation
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Recheck crates.io before requesting a publishing token
+        id: registry
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          CHECKSUM: ${{ needs.release.outputs.checksum }}
+        run: bash release-automation/.github/scripts/check-release-crate.sh
+
+      - name: Check out the release source
+        if: steps.registry.outputs.publish == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-release-rust
+        if: steps.registry.outputs.publish == 'true'
+
+      - name: Authenticate with crates.io
+        if: steps.registry.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish the Rust guest library
+        if: steps.registry.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked --registry crates-io --manifest-path rust/Cargo.toml

@@ -1,0 +1,49 @@
+[package]
+versioned_files = [
+    "rust/Cargo.toml",
+    "example/Cargo.toml",
+    { path = "rust/Cargo.lock", dependency = "wasmedge_stable_diffusion" },
+    { path = "example/Cargo.lock", dependency = "wasmedge_stable_diffusion" },
+    { path = "example/Cargo.lock", dependency = "wasmedge_stable_diffusion_example" },
+]
+changelog = "CHANGELOG.md"
+assets = "artifacts/*.wasm"
+
+[github]
+owner = "WasmEdge"
+repo = "wasmedge-stable-diffusion"
+
+[[workflows]]
+name = "prepare-release"
+
+[[workflows.steps]]
+type = "Command"
+command = "git switch -c release"
+
+[[workflows.steps]]
+type = "PrepareRelease"
+
+[[workflows.steps]]
+type = "Command"
+command = 'tree=$(git write-tree) && git commit --signoff -m "chore: prepare release $version" --trailer "Prepared-tree: $tree"'
+shell = true
+
+[[workflows.steps]]
+type = "Command"
+command = "git push --force-with-lease --set-upstream origin release"
+
+[[workflows.steps]]
+type = "CreatePullRequest"
+base = "main"
+
+[workflows.steps.title]
+template = "chore: release wasmedge-stable-diffusion $version"
+
+[workflows.steps.body]
+template = "Merging this PR publishes the Rust crate and the WASI CLI.\n\n$changelog"
+
+[[workflows]]
+name = "release"
+
+[[workflows.steps]]
+type = "Release"
